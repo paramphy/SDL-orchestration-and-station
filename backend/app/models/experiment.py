@@ -16,4 +16,5 @@ class Experiment(Base):
     control_command = Column(String(30), nullable=False, default="run")
     current_step_index = Column(Integer, nullable=False, default=0)
     retry_step_index = Column(Integer, nullable=True)
+    scheduler_error = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())

@@ -14,6 +14,7 @@ from app.database.session import get_db
 from app.models import Campaign, Experiment, Task, TaskEvent
 from app.services_orchestration import (
     SHARED_ROOT,
+    ACTIVE_TASK_STATUSES,
     has_output_conflict_marker,
     is_output_conflict_task,
     output_conflict_message,
@@ -69,7 +70,8 @@ def _experiment_payload(exp: Experiment, db: Session):
         "id": exp.id, "experiment_id": exp.experiment_id, "source_experiment_id": exp.source_experiment_id,
         "name": exp.name, "status": exp.status, "campaign_id": exp.campaign.campaign_id if exp.campaign else None,
         "campaign_order": exp.campaign_order, "control_command": exp.control_command,
-        "current_step_index": exp.current_step_index, "planned_steps": planned,
+        "current_step_index": exp.current_step_index, "scheduler_error": exp.scheduler_error,
+        "planned_steps": planned,
         "tasks": [{
             "id": t.id, "task_id": t.task_id, "experiment_id": exp.experiment_id,
             "step_id": t.step_id, "name": t.name,
@@ -130,6 +132,23 @@ def serialize_campaign(campaign: Campaign, db: Session):
             if (
                 campaign.status == "needs_attention"
                 and current_exp.status == "needs_attention"
+                and current_exp.scheduler_error
+            ):
+                current_failure = {
+                    "kind": "scheduler_error",
+                    "experiment_id": current_exp.experiment_id,
+                    "source_experiment_id": current_exp.source_experiment_id,
+                    "experiment_name": current_exp.name,
+                    "task_id": failed_task.task_id if failed_task else "",
+                    "step_id": None,
+                    "task_name": "Scheduler",
+                    "destination": None,
+                    "error": current_exp.scheduler_error,
+                    "status": current_exp.status,
+                }
+            elif (
+                campaign.status == "needs_attention"
+                and current_exp.status == "needs_attention"
                 and failed_task
                 and (
                     failed_task.status in ("failed", "blocked", "cancelled")
@@ -169,6 +188,7 @@ def serialize_campaign(campaign: Campaign, db: Session):
         "current_experiment_id": campaign.current_experiment_id,
         "current_experiment": current,
         "current_experiment_detail": current_detail,
+        "current_failure": current_failure,
         "failure_policy": campaign.failure_policy,
         "stop_reason": campaign.stop_reason,
         "created_at": campaign.created_at.isoformat() if campaign.created_at else None,
@@ -485,14 +505,14 @@ def import_campaign(payload: CampaignImport, db: Session = Depends(get_db)):
             .join(Experiment, Task.experiment_id == Experiment.id)
             .filter(
                 Experiment.campaign_id.in_([campaign.id for campaign in previous_runs]),
-                Task.status.in_(("pending", "waiting_for_operator", "running", "blocked")),
+                Task.status.in_(ACTIVE_TASK_STATUSES),
             )
             .first()
         )
         if active_task:
             raise HTTPException(
                 409,
-                "Cannot reuse existing output folders while a previous campaign run still has an active or blocked station task. "
+                "Cannot reuse existing output folders while a previous campaign run still has an active or blocked station task (including tasks queued or being dispatched). "
                 "Wait for station tasks to finish, or choose 'Create a new data folder'.",
             )
 
@@ -815,19 +835,26 @@ def retry_experiment(campaign_id: str, experiment_id: str, db: Session = Depends
     if campaign.status != "needs_attention":
         raise HTTPException(409, "The campaign must be awaiting operator attention before retrying.")
     failed_task = db.query(Task).filter(Task.experiment_id == exp.id).order_by(Task.id.desc()).first()
-    if not failed_task or failed_task.status not in ("failed", "blocked", "cancelled"):
-        raise HTTPException(409, "No failed task is available to retry.")
+    scheduler_retry = bool(exp.scheduler_error)
+    if not scheduler_retry and (
+        not failed_task or failed_task.status not in ("failed", "blocked", "cancelled")
+    ):
+        raise HTTPException(409, "No failed task or scheduler error is available to retry.")
 
-    # A blocked attempt is explicitly abandoned when the operator requests a retry.
-    # Keep its history as a cancelled attempt so it no longer holds the instrument.
-    if failed_task.status == "blocked":
-        failed_task.status = "cancelled"
-    db.add(TaskEvent(
-        task_id=failed_task.id,
-        event_type="retry_requested",
-        message="Operator requested retry; a new task ID will be issued for the same workflow step.",
-    ))
-    exp.retry_step_index = max(0, exp.current_step_index - 1)
+    if scheduler_retry:
+        # Scheduler failures happen before a new Task record is necessarily
+        # created. current_step_index still points at the uncreated step.
+        exp.retry_step_index = exp.current_step_index
+    else:
+        # A blocked attempt is explicitly abandoned when the operator requests a retry.
+        if failed_task.status == "blocked":
+            failed_task.status = "cancelled"
+        db.add(TaskEvent(
+            task_id=failed_task.id,
+            event_type="retry_requested",
+            message="Operator requested retry; a new task ID will be issued for the same workflow step.",
+        ))
+        exp.retry_step_index = max(0, exp.current_step_index - 1)
     exp.status = "running"
     for other in db.query(Experiment).filter_by(campaign_id=campaign.id).all():
         if other.status == "paused":

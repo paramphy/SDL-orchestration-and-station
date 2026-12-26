@@ -97,7 +97,8 @@ function ExperimentCard({experiment,actionBusy,onStandaloneControl,onStandaloneR
  const campaignManaged=Boolean(experiment.campaign_id)
  const terminal=['completed','stopped','aborted','skipped'].includes(state)
  const latestTask=(experiment.tasks||[])[(experiment.tasks||[]).length-1]
- const retryable=state==='needs_attention'&&latestTask&&!latestTask.output_conflict&&['failed','blocked','cancelled'].includes(normalized(latestTask.status))
+ const schedulerRetryable=state==='needs_attention'&&Boolean(experiment.scheduler_error)
+ const retryable=schedulerRetryable||(state==='needs_attention'&&!!latestTask&&!latestTask.output_conflict&&['failed','blocked','cancelled'].includes(normalized(latestTask.status)))
  const busy=Boolean(actionBusy)
  return <section className="panel experiment-card">
   <div className="experiment-head">
@@ -105,6 +106,7 @@ function ExperimentCard({experiment,actionBusy,onStandaloneControl,onStandaloneR
    <Pill value={niceStatus(state)}/>
   </div>
   {campaignManaged&&<p className="managed-note">Managed by campaign {experiment.campaign_id}. Use the Campaigns tab for execution controls.</p>}
+  {experiment.scheduler_error&&<div className="error refresh-error" role="alert"><AlertCircle size={17}/><div><b>Scheduling needs attention</b><p>{experiment.scheduler_error}</p></div></div>}
   {!campaignManaged&&<div className="experiment-control-panel">
    <div className="experiment-control-heading"><b>Experiment controls</b><small>{state==='paused'?'Workflow paused — no new tasks will be issued.':state==='stopped'||state==='aborted'?'Workflow stopped — progress is preserved. Reopen to continue.':state==='needs_attention'?'An operator decision is required before this experiment can continue.':state==='completed'?'All experiment steps completed.':state==='running'?'Workflow running; stations execute their tasks independently.':'Ready for standalone execution.'}</small></div>
    <div className="experiment-actions">
@@ -113,7 +115,7 @@ function ExperimentCard({experiment,actionBusy,onStandaloneControl,onStandaloneR
     <button className="action primary" disabled={busy||state!=='paused'} onClick={()=>onStandaloneControl(experiment.experiment_id,'resume')}><Play size={13}/> Resume</button>
     {(state==='stopped'||state==='aborted')&&<button className="action primary" disabled={busy} onClick={()=>onStandaloneControl(experiment.experiment_id,'reopen')}><Play size={13}/> Reopen</button>}
     <button className="action danger" disabled={busy||terminal} onClick={()=>onStandaloneControl(experiment.experiment_id,'stop')}><Square size={12}/> Stop</button>
-    {retryable&&<button className="action primary" disabled={busy} onClick={()=>onStandaloneRetry(experiment.experiment_id)}><RotateCcw size={13}/> Retry last step</button>}
+    {retryable&&<button className="action primary" disabled={busy} onClick={()=>onStandaloneRetry(experiment.experiment_id)}><RotateCcw size={13}/>{schedulerRetryable?'Retry workflow':'Retry last step'}</button>}
    </div>
   </div>}
   <WorkflowDiagram tasks={experiment.tasks||[]} plannedSteps={experiment.planned_steps||[]}/>
@@ -172,10 +174,10 @@ function CampaignSummaryCard({campaign,busy,onAction,onSelect,showExperimentDeta
   {showExperimentDetails&&failed&&<div className="failure-panel">
    <div className="failure-heading"><AlertCircle size={17}/><b>Experiment needs attention</b></div>
    <b>{failed.experiment_name||failed.source_experiment_id||failed.experiment_id} · {failed.task_name}</b>
-   <small>{failed.task_id} · {failed.status}</small>
+   <small>{failed.task_id?failed.task_id+' · ':''}{failed.status}</small>
    <p>{failed.error||'The station reported a failure without an error description.'}</p>
    {failed.kind!=='output_conflict'&&<div className="failure-actions">
-    <button className="action primary" disabled={busy} onClick={()=>onAction(campaign.campaign_id,'retry:'+failed.experiment_id)}><RotateCcw size={13}/> Retry experiment</button>
+    <button className="action primary" disabled={busy} onClick={()=>onAction(campaign.campaign_id,'retry:'+failed.experiment_id)}><RotateCcw size={13}/>{failed.kind==='scheduler_error'?'Retry workflow':'Retry experiment'}</button>
     <button className="action" disabled={busy} onClick={()=>onAction(campaign.campaign_id,'skip:'+failed.experiment_id)}><SkipForward size={13}/> Skip experiment</button>
    </div>}
   </div>}
@@ -564,7 +566,7 @@ function WorkspaceApp({user,onLogout}:{user:SessionUser;onLogout:()=>void}){
       </>}/>
       <Route path="/tasks" element={<>
        <PageHeading title="Tasks & queue" description="Individual instrument operations and their station-reported status." aside={<Pill value={tasks.length+' tasks'}/>}/>
-       <section className="panel"><table><thead><tr><th>Task</th><th>Experiment</th><th>Station</th><th>Operation</th><th>Status</th><th>Created</th><th>Recovery</th></tr></thead><tbody>{tasks.map(t=><tr key={t.task_id}><td><b>{t.task_id}</b><small>{t.name}</small></td><td>{t.experiment_id||'—'}</td><td>{t.machine_id||'—'}<small>{t.instrument_id||'Instrument unknown'}</small></td><td>{t.operation||'—'}</td><td><Pill value={niceStatus(t.status)}/></td><td>{heartbeat(t.created_at)}</td><td>{normalized(t.status)==='running'?<button className="action danger" disabled={busyAction===t.task_id+':mark-failed'} onClick={()=>void markTaskFailed(t.task_id)}>{busyAction===t.task_id+':mark-failed'?'Updating…':'Mark failed'}</button>:'—'}</td></tr>)}</tbody></table>{!tasks.length&&<Empty>No tasks have been issued.</Empty>}</section>
+       <section className="panel"><table><thead><tr><th>Task</th><th>Experiment</th><th>Station</th><th>Operation</th><th>Status</th><th>Created</th><th>Recovery</th></tr></thead><tbody>{tasks.map(t=><tr key={t.task_id}><td><b>{t.task_id}</b><small>{t.name}</small></td><td>{t.experiment_id||'—'}</td><td>{t.machine_id||'—'}<small>{t.instrument_id||'Instrument unknown'}</small></td><td>{t.operation||'—'}</td><td><Pill value={niceStatus(t.status)}/></td><td>{heartbeat(t.created_at)}</td><td>{['pending','waiting_for_operator','running'].includes(normalized(t.status))?<button className="action danger" disabled={busyAction===t.task_id+':mark-failed'} onClick={()=>void markTaskFailed(t.task_id)}>{busyAction===t.task_id+':mark-failed'?'Updating…':'Mark failed'}</button>:'—'}</td></tr>)}</tbody></table>{!tasks.length&&<Empty>No tasks have been issued.</Empty>}</section>
       </>}/>
       <Route path="/data" element={<DataPage/>}/>
       <Route path="/settings" element={<SettingsPage/>}/>

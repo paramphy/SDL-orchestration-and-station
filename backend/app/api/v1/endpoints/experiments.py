@@ -31,6 +31,7 @@ def serialize(e: Experiment, db: Session):
         "campaign_id": e.campaign.campaign_id if e.campaign else None,
         "campaign_order": e.campaign_order, "name": e.name, "status": e.status,
         "control_command": e.control_command, "current_step_index": e.current_step_index,
+        "scheduler_error": e.scheduler_error,
         "created_at": e.created_at.isoformat() if e.created_at else None,
         "planned_steps": planned_steps,
         "tasks": [{
@@ -214,16 +215,25 @@ def retry(experiment_id: str, db: Session = Depends(get_db)):
         .order_by(Task.id.desc())
         .first()
     )
-    if not latest or latest.status not in ("failed", "blocked", "cancelled") or has_output_conflict_marker(latest):
-        raise HTTPException(409, "No failed task attempt is available to retry.")
-    if latest.status == "blocked":
-        latest.status = "cancelled"
-    db.add(TaskEvent(
-        task_id=latest.id,
-        event_type="retry_requested",
-        message="Operator requested retry; a new task ID will be issued for the same workflow step.",
-    ))
-    e.retry_step_index = max(0, e.current_step_index - 1)
+    scheduler_retry = bool(e.scheduler_error)
+    if not scheduler_retry and (
+        not latest
+        or latest.status not in ("failed", "blocked", "cancelled")
+        or has_output_conflict_marker(latest)
+    ):
+        raise HTTPException(409, "No failed task or scheduler error is available to retry.")
+    if scheduler_retry:
+        # No task record was created for the failed scheduling attempt.
+        e.retry_step_index = e.current_step_index
+    else:
+        if latest.status == "blocked":
+            latest.status = "cancelled"
+        db.add(TaskEvent(
+            task_id=latest.id,
+            event_type="retry_requested",
+            message="Operator requested retry; a new task ID will be issued for the same workflow step.",
+        ))
+        e.retry_step_index = max(0, e.current_step_index - 1)
     e.status = "running"
     e.control_command = "run"
     db.commit()

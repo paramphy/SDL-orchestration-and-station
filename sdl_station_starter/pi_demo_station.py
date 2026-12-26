@@ -27,7 +27,7 @@ INSTRUMENT_CHECK_INTERVAL_S = 60.0
 LOG_LEVEL = logging.INFO
 
 _HEARTBEAT_LOCK = threading.RLock()
-_HEARTBEAT_STATE = ("online", "unknown", "Not checked yet")
+_HEARTBEAT_STATE = ("online", "unknown", "Not checked yet", None)
 
 # Set to False only for a station that genuinely has no physical setup step.
 REQUIRE_OPERATOR_CONFIRMATION = True
@@ -168,7 +168,7 @@ def publish_status(task_id: str, status: str, **extra: Any) -> None:
     atomic_write_json(SHARED_FOLDER / "status" / MACHINE_ID / f"{task_id}.json", payload)
 
 
-def _write_heartbeat_files(machine_state: str, instrument_state: str, message: str) -> None:
+def _write_heartbeat_files(machine_state: str, instrument_state: str, message: str, current_task_id: str | None = None) -> None:
     timestamp = utc_now()
     atomic_write_json(SHARED_FOLDER / "heartbeat" / "machines" / f"{MACHINE_ID}.json", {
         "machine_id": MACHINE_ID, "hostname": socket.gethostname(), "state": machine_state,
@@ -176,14 +176,14 @@ def _write_heartbeat_files(machine_state: str, instrument_state: str, message: s
     })
     atomic_write_json(SHARED_FOLDER / "heartbeat" / "instruments" / f"{INSTRUMENT_ID}.json", {
         "machine_id": MACHINE_ID, "instrument_id": INSTRUMENT_ID,
-        "state": instrument_state, "updated_at": timestamp, "message": message,
+        "state": instrument_state, "updated_at": timestamp, "message": message, "current_task_id": current_task_id,
     })
 
 
-def publish_heartbeats(machine_state: str, instrument_state: str, message: str = "") -> None:
+def publish_heartbeats(machine_state: str, instrument_state: str, message: str = "", current_task_id: str | None = None) -> None:
     global _HEARTBEAT_STATE
     with _HEARTBEAT_LOCK:
-        _HEARTBEAT_STATE = (machine_state, instrument_state, message)
+        _HEARTBEAT_STATE = (machine_state, instrument_state, message, current_task_id)
         _write_heartbeat_files(*_HEARTBEAT_STATE)
 
 
@@ -200,9 +200,20 @@ def _heartbeat_worker(stop_event: threading.Event) -> None:
 def process_instruction(instruction_path: Path) -> None:
     # Atomic rename in the SAME folder prevents two Station instances claiming one task.
     claimed_path = instruction_path.with_name(instruction_path.name + ".claimed")
+    task_id_hint = instruction_path.stem
+    # Publish ownership before the atomic rename so recovery can distinguish
+    # an idle restarted station from one that is currently claiming this task.
+    publish_heartbeats(
+        "online",
+        "waiting_for_operator",
+        f"Claiming task {task_id_hint}",
+        current_task_id=task_id_hint,
+    )
     try:
         os.replace(instruction_path, claimed_path)
     except FileNotFoundError:
+        if not claimed_path.exists():
+            publish_heartbeats("online", "ready", "No task claimed", current_task_id=None)
         return
 
     task: dict[str, Any] = {}
@@ -229,7 +240,7 @@ def process_instruction(instruction_path: Path) -> None:
             return
 
         publish_status(task_id, "waiting_for_operator", instruction_file=claimed_path.name)
-        publish_heartbeats("online", "waiting_for_operator", f"Waiting for task {task_id}")
+        publish_heartbeats("online", "waiting_for_operator", f"Waiting for task {task_id}", current_task_id=task_id)
         if REQUIRE_OPERATOR_CONFIRMATION:
             decision, note = operator_confirmation(task)
             if decision == "problem":
@@ -242,14 +253,14 @@ def process_instruction(instruction_path: Path) -> None:
                 return
 
         publish_status(task_id, "running")
-        publish_heartbeats("busy", "busy", f"Executing task {task_id}")
+        publish_heartbeats("busy", "busy", f"Executing task {task_id}", current_task_id=task_id)
         result = execute(str(task["operation"]), task.get("parameters", {}), task)
         publish_status(task_id, "completed", result=result)
-        publish_heartbeats("online", "ready", f"Task {task_id} completed")
+        publish_heartbeats("online", "ready", f"Task {task_id} completed", current_task_id=None)
     except Exception as exc:
         logging.exception("Task %s failed", task_id)
         publish_status(task_id, "failed", error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc())
-        publish_heartbeats("online", "fault", f"Task {task_id} failed: {exc}")
+        publish_heartbeats("online", "fault", f"Task {task_id} failed: {exc}", current_task_id=None)
     # Keep .claimed as a durable record. Do not auto-run it after a crash/restart.
 
 

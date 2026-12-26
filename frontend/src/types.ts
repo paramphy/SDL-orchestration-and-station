@@ -3,10 +3,10 @@ export type Machine = {id:number;machine_id:string;name:string;hostname?:string|
 export type Instrument = {id:number;instrument_id?:string|null;name:string;instrument_type?:string|null;type?:string|null;status?:string|null;is_alive?:boolean|null;last_heartbeat?:string|null;heartbeat_message?:string|null;machine_id?:number|null;machine_name?:string|null;machine?:{id:number;name:string}|null}
 export type Task = {id:number;task_id:string;experiment_id:string|null;step_id:string|null;name:string;operation:string|null;status:string;machine_id:string|null;machine_name:string|null;instrument_id?:string|null;destination:string|null;output_files?:string[]|null;error?:string|null;output_conflict?:boolean;created_at?:string|null;started_at?:string|null;completed_at?:string|null}
 export type PlannedStep = {step_id:string;name:string;operation:string;machine_id:string}
-export type Experiment = {id:number;experiment_id:string;source_experiment_id?:string|null;campaign_id?:string|null;campaign_order?:number|null;name:string;status:string;control_command:string;current_step_index:number;created_at?:string|null;planned_steps?:PlannedStep[];tasks:Task[]}
+export type Experiment = {id:number;experiment_id:string;source_experiment_id?:string|null;campaign_id?:string|null;campaign_order?:number|null;name:string;status:string;control_command:string;current_step_index:number;scheduler_error?:string|null;created_at?:string|null;planned_steps?:PlannedStep[];tasks:Task[]}
 export type PaginatedExperiments = {total:number;offset:number;limit:number;experiments:Experiment[]}
 export type CampaignExperiment = {experiment_id:string;source_experiment_id?:string|null;name:string;status:string;campaign_order:number}
-export type CampaignFailure = {experiment_id:string;source_experiment_id?:string|null;experiment_name?:string|null;task_id:string;step_id?:string|null;task_name:string;error?:string|null;kind?:'task_failure'|'output_conflict';destination?:string|null;status:string}
+export type CampaignFailure = {experiment_id:string;source_experiment_id?:string|null;experiment_name?:string|null;task_id:string;step_id?:string|null;task_name:string;error?:string|null;kind?:'task_failure'|'output_conflict'|'scheduler_error';destination?:string|null;status:string}
 export type Campaign = {
   id:number;campaign_id:string;source_campaign_id?:string|null;run_number?:number;name:string;description?:string|null;status:string;
   current_experiment_id?:string|null;current_experiment?:CampaignExperiment|null;current_experiment_detail?:Experiment|null;

@@ -1366,27 +1366,39 @@ def test_campaign_reimport_replace_is_blocked_while_prior_station_task_is_active
         old_root.mkdir(parents=True)
         (old_root / "keep.txt").write_text("active run output", encoding="utf-8")
 
-        db.add(
-            Task(
-                task_id="task-active-reimport-guard",
+        # Reusing a data folder must be blocked for every non-terminal
+        # dispatch/queue/execution state, not only tasks already running.
+        for index, active_status in enumerate((
+            "waiting_for_station",
+            "dispatch_pending",
+            "dispatching",
+            "pending",
+            "waiting_for_operator",
+            "running",
+            "blocked",
+        )):
+            active_task = Task(
+                task_id=f"task-active-reimport-guard-{index}",
                 name="Active Raman task",
-                status="running",
+                status=active_status,
                 experiment_id=first_exp.id,
             )
-        )
-        db.commit()
+            db.add(active_task)
+            db.commit()
 
-        with pytest.raises(HTTPException) as exc:
-            campaign_api.import_campaign(
-                CampaignImport(
-                    campaign_folder=folder.name,
-                    output_policy="replace_existing",
-                ),
-                db,
-            )
+            with pytest.raises(HTTPException) as exc:
+                campaign_api.import_campaign(
+                    CampaignImport(
+                        campaign_folder=folder.name,
+                        output_policy="replace_existing",
+                    ),
+                    db,
+                )
 
-        assert exc.value.status_code == 409
-        assert "active or blocked station task" in str(exc.value.detail)
+            assert exc.value.status_code == 409, active_status
+            assert "active or blocked station task" in str(exc.value.detail)
+            db.delete(active_task)
+            db.commit()
         assert old_root.is_dir()
         assert (old_root / "keep.txt").read_text(encoding="utf-8") == "active run output"
         assert list(old_root.parent.glob(f"{old_root.name}.backup-run*")) == []
@@ -1782,6 +1794,7 @@ def test_scheduler_error_is_isolated_to_one_experiment(monkeypatch):
         assert not orchestration._safe_create_next_task(db, experiment)
         assert experiment.status == "needs_attention"
         assert experiment.control_command == "scheduler_error"
+        assert experiment.scheduler_error == "ValueError: bad experiment"
     finally:
         db.close()
         engine.dispose()

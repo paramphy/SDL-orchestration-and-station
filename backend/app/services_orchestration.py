@@ -27,6 +27,38 @@ def _normal(s: str) -> str:
     return ''.join(c.lower() if c.isalnum() else '_' for c in s).strip('_')
 
 
+def _resolve_step_instrument(step: dict[str, Any]) -> str | None:
+    """Resolve an instrument from its canonical technique, never its occurrence suffix."""
+    machine_id = str(step.get("machine_id") or "")
+    station = _station_dirs().get(machine_id, {})
+    configured = station.get("instruments", []) if isinstance(station, dict) else []
+    configured_ids = list(configured.keys()) if isinstance(configured, dict) else list(configured)
+    configured_ids = [str(value) for value in configured_ids if str(value).strip()]
+
+    explicit = str(step.get("instrument_id") or "").strip()
+    if explicit:
+        return next((value for value in configured_ids if _normal(value) == _normal(explicit)), None)
+
+    # Repeated techniques have suffixes such as _02. Strip only the generated
+    # occurrence suffix before resolving the technique-to-instrument mapping.
+    base_step_id = re.sub(r"_\d+$", "", str(step.get("step_id") or ""))
+    technique_key = _normal(base_step_id)
+    aliases = {technique_key}
+    operation_key = _normal(str(step.get("operation") or ""))
+    if operation_key:
+        aliases.add(operation_key)
+    if technique_key in {"thorlabs_camera", "thorcam"} or operation_key == "camera_capture":
+        aliases.update({"thorlabs_camera", "thorcam"})
+
+    matches = [
+        value for value in configured_ids
+        if _normal(value) in aliases
+    ]
+    # Fail closed on ambiguous or unmapped techniques. Do not silently route an
+    # unrelated operation to the only instrument registered on a station.
+    return matches[0] if len(matches) == 1 else None
+
+
 ACTIVE_TASK_STATUSES = ('waiting_for_station', 'dispatch_pending', 'dispatching', 'pending', 'waiting_for_operator', 'running', 'blocked')
 
 
@@ -460,16 +492,57 @@ def _dispatch_pending_instructions() -> None:
                 claimed_path = instruction_path.with_name(instruction_path.name + ".claimed")
                 status_path = _status_file(task)
 
+                def quarantine_duplicate_instruction() -> None:
+                    # A claimed record proves the station already took ownership.
+                    # A leftover unclaimed copy must not remain in task-*.json,
+                    # otherwise the station could execute the same task twice.
+                    if instruction_path.exists():
+                        duplicate_path = instruction_path.with_name(
+                            instruction_path.name + ".duplicate"
+                        )
+                        if duplicate_path.exists():
+                            duplicate_path = instruction_path.with_name(
+                                instruction_path.name + f".duplicate-{uuid.uuid4().hex[:8]}"
+                            )
+                        os.replace(instruction_path, duplicate_path)
+                        logging.warning(
+                            "Quarantined duplicate instruction for task %s at %s",
+                            task.task_id,
+                            duplicate_path,
+                        )
+
+                # Inspect the unclaimed instruction before the claimed record.
+                # If both exist, the claimed record wins and the unclaimed copy
+                # is quarantined so a station glob cannot launch a second attempt.
                 if status_path.exists():
+                    quarantine_duplicate_instruction()
                     _sync_task_status(db, task)
-                    if task.status == "dispatch_pending":
+                    if task.status in {"dispatch_pending", "dispatching"}:
                         task.status = "pending"
                     _event(
                         db,
                         task,
                         "dispatch_reconciled",
-                        "A station status file already exists; instruction was not republished.",
+                        "A station status file already exists; any duplicate unclaimed instruction was quarantined.",
                     )
+                elif instruction_path.exists():
+                    if claimed_path.exists():
+                        quarantine_duplicate_instruction()
+                        task.status = "pending"
+                        _event(
+                            db,
+                            task,
+                            "dispatch_reconciled",
+                            "Both instruction and claimed files existed; the unclaimed duplicate was quarantined.",
+                        )
+                    else:
+                        task.status = "pending"
+                        _event(
+                            db,
+                            task,
+                            "dispatch_reconciled",
+                            "The existing instruction file was retained; it was not overwritten.",
+                        )
                 elif claimed_path.exists():
                     task.status = "pending"
                     _event(
@@ -477,14 +550,6 @@ def _dispatch_pending_instructions() -> None:
                         task,
                         "dispatch_reconciled",
                         "A station claimed file already exists; instruction was not republished.",
-                    )
-                elif instruction_path.exists():
-                    task.status = "pending"
-                    _event(
-                        db,
-                        task,
-                        "dispatch_reconciled",
-                        "The existing instruction file was retained; it was not overwritten.",
                     )
                 else:
                     _publish_task_instruction(db, exp, task)
@@ -502,7 +567,7 @@ def _dispatch_pending_instructions() -> None:
 
 
 def cancel_unissued_task(db: Session, task: Task | None, event_type: str, message: str) -> bool:
-    """Cancel a queued task only when no instruction has reached shared storage."""
+    """Cancel an unsent task with a database compare-and-set against the dispatcher."""
     if task is None or task.status not in {"waiting_for_station", "dispatch_pending"}:
         return False
     instruction_path = _instruction_file(task)
@@ -510,8 +575,27 @@ def cancel_unissued_task(db: Session, task: Task | None, event_type: str, messag
     status_path = _status_file(task)
     if instruction_path.exists() or claimed_path.exists() or status_path.exists():
         return False
+
+    completed_at = utcnow()
+    updated = (
+        db.query(Task)
+        .filter(
+            Task.id == task.id,
+            Task.status.in_(("waiting_for_station", "dispatch_pending")),
+        )
+        .update(
+            {"status": "cancelled", "completed_at": completed_at},
+            synchronize_session=False,
+        )
+    )
+    if updated != 1:
+        # The dispatcher may have won the dispatch_pending -> dispatching
+        # claim after the file check. Never overwrite that state with cancelled.
+        db.refresh(task)
+        return False
+
     task.status = "cancelled"
-    task.completed_at = utcnow()
+    task.completed_at = completed_at
     _event(db, task, event_type, message)
     return True
 
@@ -895,25 +979,13 @@ def _create_next_task(db: Session, exp: Experiment):
     destination_path = _destination_path(destination)
     task_id = f"task-{exp.experiment_id}-{next_index + 1:03d}-{uuid.uuid4().hex[:8]}"
 
-    instrument_id = step.get("instrument_id")
-    if not instrument_id and _normal(str(step.get("step_id", ""))) == "thorlabs_camera":
-        instrument_id = "THORCAM"
+    instrument_id = _resolve_step_instrument(step)
     if not instrument_id:
-        configured = _station_dirs().get(step["machine_id"], {}).get("instruments", [])
-        configured_ids = list(configured.keys()) if isinstance(configured, dict) else list(configured)
-        matching = [
-            value for value in configured_ids
-            if _normal(str(value)) == _normal(str(step.get("step_id", "")))
-        ]
-        if not matching:
-            matching = [
-                value for value in configured_ids
-                if _normal(str(value)) == _normal(str(step.get("operation", "")))
-            ]
-        if len(matching) == 1:
-            instrument_id = matching[0]
-        elif len(configured_ids) == 1:
-            instrument_id = configured_ids[0]
+        raise ValueError(
+            "No configured instrument matches workflow technique "
+            f"'{step['step_id']}' on station '{step['machine_id']}'. "
+            "Check the station instruments list and technique mapping in orchestration_config.yaml."
+        )
 
     # Check instrument reservation before creating either a normal task or an
     # output-conflict decision. The conflict task itself then reserves the
@@ -924,13 +996,6 @@ def _create_next_task(db: Session, exp: Experiment):
     parameters = dict(step.get("parameters") or {})
     if str(step.get("operation") or "").lower() != "camera.capture":
         parameters.setdefault("output_path", destination)
-
-    if not instrument_id:
-        logging.warning(
-            "No instrument could be resolved for workflow step %s on %s; task is not issued.",
-            step["step_id"], step["machine_id"],
-        )
-        return
 
     output_exists = destination_path.exists()
     if output_exists and destination_path.is_dir():
@@ -1020,15 +1085,19 @@ def _safe_create_next_task(db: Session, exp: Experiment) -> bool:
     try:
         with db.begin_nested():
             _create_next_task(db, exp)
+        if exp.scheduler_error:
+            exp.scheduler_error = None
         return True
     except Exception as exc:
+        error_message = f"{type(exc).__name__}: {exc}"
         logging.exception(
             "Scheduler isolated experiment %s after a workflow error: %s",
             exp.experiment_id,
-            exc,
+            error_message,
         )
         exp.status = "needs_attention"
         exp.control_command = "scheduler_error"
+        exp.scheduler_error = error_message
         return False
 
 
